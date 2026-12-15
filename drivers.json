@@ -1,0 +1,31 @@
+{
+  "drivers": [
+    {
+      "name": "RT Dev",
+      "category": "RT",
+      "version": "1.0",
+      "file": "RT/driver.sh",
+      "sha256": "",
+      "android": "16",
+      "kernel": "6.12.30"
+    },
+    {
+      "name": "Paradise",
+      "category": "Paradise",
+      "version": "1.0",
+      "file": "Paradise/driver.sh",
+      "sha256": "",
+      "android": "16",
+      "kernel": "6.12.30"
+    },
+    {
+      "name": "Bing",
+      "category": "Bing",
+      "version": "1.0",
+      "file": "Bing/driver.sh",
+      "sha256": "",
+      "android": "16",
+      "kernel": "6.12.30"
+    }
+  ]
+}
