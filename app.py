@@ -1,12 +1,13 @@
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import time
 import uuid
 
-from flask import Flask, jsonify, request, send_from_directory, render_template_string
+from flask import Flask, jsonify, request, render_template_string
 
 from device import get_device, kernel_family, scan_catalog, sha256_of
 
@@ -29,10 +30,10 @@ def load_manifest():
         return {}
     out = {}
     for d in raw:
-        file_path = d.get("file", "")
-        if file_path:
-            out[file_path] = {
-                "purpose": d.get("purpose", "Not documented in drivers.json - inspect before use."),
+        fp = d.get("file", "")
+        if fp:
+            out[fp] = {
+                "purpose": d.get("purpose", ""),
                 "kernel": d.get("kernel", "Unknown"),
                 "sha256": d.get("sha256", ""),
                 "version": d.get("version", ""),
@@ -41,13 +42,13 @@ def load_manifest():
 
 
 def find_su():
-    for candidate in ("su", "/system/xbin/su", "/system/bin/su",
-                      "/sbin/su", "/su/bin/su", "/debug_ramdisk/su"):
-        if "/" in candidate:
-            if os.path.exists(candidate):
-                return candidate
+    for c in ("su", "/system/xbin/su", "/system/bin/su",
+              "/sbin/su", "/su/bin/su", "/debug_ramdisk/su"):
+        if "/" in c:
+            if os.path.exists(c):
+                return c
         else:
-            p = shutil.which(candidate)
+            p = shutil.which(c)
             if p:
                 return p
     return None
@@ -58,14 +59,57 @@ def save_audit(record):
         json.dump(record, f, indent=2)
 
 
+def list_modules():
+    mods = []
+    try:
+        with open("/proc/modules", "r") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    mods.append({
+                        "name": p[0], "size": p[1],
+                        "refcount": int(p[2]) if p[2].isdigit() else 0,
+                    })
+        if mods:
+            return mods
+    except Exception:
+        pass
+    su = find_su()
+    if su:
+        try:
+            out = subprocess.run([su, "-c", "lsmod"], capture_output=True,
+                                 text=True, timeout=10,
+                                 stdin=subprocess.DEVNULL).stdout
+            for line in out.splitlines()[1:]:
+                p = line.split()
+                if len(p) >= 3:
+                    mods.append({
+                        "name": p[0], "size": p[1],
+                        "refcount": int(p[2]) if p[2].isdigit() else 0,
+                    })
+        except Exception:
+            pass
+    return mods
+
+
+def interpret_failure(text):
+    t = (text or "").lower()
+    if "file exists" in t or "eexist" in t:
+        return ("Module is already loaded. Unload it below, or reboot the device, then retry.")
+    if "operation not permitted" in t or "permission denied" in t or "access denied" in t:
+        return "Root was denied. Approve the su prompt in Magisk/KernelSU for Termux."
+    if "invalid module format" in t or "exec format error" in t:
+        return "Kernel rejected the module — this driver doesn't match this kernel build."
+    if "no such file or directory" in t or "not found" in t:
+        return "A required file or command is missing."
+    if "no space left" in t:
+        return "Device storage is full."
+    return ""
+
+
 @app.route("/")
 def home():
     return render_template_string(HTML)
-
-
-@app.route("/assets/logo.png")
-def logo():
-    return send_from_directory(ROOT, "logo.png")
 
 
 @app.route("/api/scan")
@@ -73,48 +117,46 @@ def api_scan():
     device = get_device()
     kernel = device.get("kernel", "")
     family = kernel_family(kernel)
-    manifest = load_manifest()
-    groups = scan_catalog(DRIVER_DIR, family, manifest)
-    return jsonify({
-        "device": device,
-        "kernel": kernel,
-        "family": family,
-        "groups": groups,
-    })
+    groups = scan_catalog(DRIVER_DIR, family, load_manifest())
+    return jsonify({"device": device, "kernel": kernel,
+                    "family": family, "groups": groups})
 
 
-@app.route("/api/stage", methods=["POST"])
-def api_stage():
-    """Audit-only record: highlights a selection. Does not execute anything."""
+@app.route("/api/modules")
+def api_modules():
+    return jsonify({"modules": list_modules()})
+
+
+@app.route("/api/unload", methods=["POST"])
+def api_unload():
     data = request.get_json(silent=True) or {}
-    path = str(data.get("path", ""))
-    sha256 = str(data.get("sha256", ""))
-    if not path or ".." in path or path.startswith("/"):
-        return jsonify({"success": False, "message": "Invalid path."}), 400
+    name = str(data.get("name", "")).strip()
+    if not name or not re.match(r"^[A-Za-z0-9_\-]+$", name):
+        return jsonify({"success": False, "message": "Invalid module name."}), 400
 
-    full = os.path.join(DRIVER_DIR, path)
-    if not os.path.isfile(full):
-        return jsonify({"success": False, "message": "File not found."}), 404
+    su = find_su()
+    if not su:
+        return jsonify({"success": False, "message": "su not found."}), 403
+    try:
+        proc = subprocess.run([su, "-c", f"rmmod {shlex.quote(name)}"],
+                              capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return jsonify({"success": False, "message": "rmmod timed out."}), 504
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
 
-    record_id = uuid.uuid4().hex[:12]
-    record = {
-        "id": record_id,
-        "path": path,
-        "claimed_sha256": sha256,
-        "staged_at": time.time(),
-        "status": "selected_for_review",
-        "note": "Selection recorded. No copy or execution performed by this endpoint.",
-    }
-    save_audit(record)
-    return jsonify({"success": True, "record": record})
+    out = (proc.stdout + proc.stderr).strip()
+    return jsonify({
+        "success": proc.returncode == 0,
+        "output": out,
+        "message": ("Module unloaded." if proc.returncode == 0
+                    else (out or f"rmmod exited {proc.returncode}.")),
+    })
 
 
 @app.route("/api/load", methods=["POST"])
 def api_load():
-    """
-    Copy the selected driver to /data/local/tmp/ and execute it as root.
-    Returns stdout/stderr and an audit record.
-    """
     data = request.get_json(silent=True) or {}
     path = str(data.get("path", ""))
     claimed_sha = str(data.get("sha256", ""))
@@ -130,10 +172,7 @@ def api_load():
 
     actual_sha = sha256_of(full)
     if claimed_sha and actual_sha != claimed_sha:
-        return jsonify({
-            "success": False,
-            "message": "Integrity check failed: file changed since scan. Re-scan first.",
-        }), 409
+        return jsonify({"success": False, "message": "File changed since scan. Re-scan."}), 409
 
     su = find_su()
     if not su:
@@ -143,37 +182,28 @@ def api_load():
         }), 403
 
     record_id = uuid.uuid4().hex[:12]
-    staged_name = f"xm_driver_{record_id}.sh"
-    staged_path = os.path.join(TMP_DIR, staged_name)
+    staged_path = os.path.join(TMP_DIR, f"xm_driver_{record_id}.sh")
 
-    record = {
-        "id": record_id,
-        "path": path,
-        "sha256": actual_sha,
-        "staged_at": time.time(),
-        "staged_path": staged_path,
-        "status": "executing",
-    }
+    record = {"id": record_id, "path": path, "sha256": actual_sha,
+              "staged_at": time.time(), "staged_path": staged_path,
+              "status": "executing"}
     save_audit(record)
 
     q_src = shlex.quote(full)
     q_dst = shlex.quote(staged_path)
-    # One su invocation: copy, chmod, run. stdin closed so drivers can't hang on input.
     command = f"cp {q_src} {q_dst} && chmod 700 {q_dst} && sh {q_dst}"
 
     try:
-        proc = subprocess.run(
-            [su, "-c", command],
-            capture_output=True, text=True,
-            timeout=180,
-            stdin=subprocess.DEVNULL,
-        )
+        proc = subprocess.run([su, "-c", command], capture_output=True,
+                              text=True, timeout=180,
+                              stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         record["status"] = "timeout"
         save_audit(record)
         return jsonify({
             "success": False,
-            "message": "Driver execution timed out after 180s.",
+            "message": "Execution timed out after 180 seconds.",
+            "hint": "Driver is likely stuck waiting for input.",
             "record": record,
         }), 504
     except Exception as e:
@@ -182,10 +212,14 @@ def api_load():
         save_audit(record)
         return jsonify({"success": False, "message": str(e), "record": record}), 500
 
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    hint = interpret_failure(combined) if proc.returncode != 0 else ""
+
     record["status"] = "completed" if proc.returncode == 0 else "failed"
     record["returncode"] = proc.returncode
     record["stdout"] = proc.stdout[-16000:]
     record["stderr"] = proc.stderr[-16000:]
+    record["hint"] = hint
     save_audit(record)
 
     return jsonify({
@@ -194,9 +228,10 @@ def api_load():
         "stdout": proc.stdout,
         "stderr": proc.stderr,
         "staged_path": staged_path,
+        "hint": hint,
+        "message": "Loaded successfully." if proc.returncode == 0
+                   else f"Exited with code {proc.returncode}.",
         "record": record,
-        "message": ("Driver executed successfully." if proc.returncode == 0
-                    else f"Driver exited with code {proc.returncode}."),
     })
 
 
@@ -208,178 +243,492 @@ HTML = r"""
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>XM Driver Loader</title>
 <style>
-:root{--bg:#06030d;--card:rgba(20,12,36,.92);--line:rgba(147,51,234,.25);--p:#c084fc;--g:linear-gradient(95deg,#7e22ce,#9333ea 55%,#f472b6);--mut:#a79bbd;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--spring:cubic-bezier(.175,.885,.32,1.1)}
+:root{
+  --bg:#050210; --card:rgba(20,12,36,.85);
+  --line:rgba(147,51,234,.22); --p:#c084fc;
+  --g:linear-gradient(95deg,#7e22ce,#9333ea 55%,#f472b6);
+  --mut:#a79bbd; --ok:#10b981; --warn:#f59e0b; --bad:#ef4444;
+  --spring:cubic-bezier(.34,1.56,.64,1);
+  --smooth:cubic-bezier(.16,1,.3,1);
+}
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{background:var(--bg);color:#fff;font:15px/1.6 system-ui,sans-serif;overflow-x:hidden;padding-bottom:30px}
-.bg{position:fixed;inset:0;z-index:-1;overflow:hidden}
-.bg i{position:absolute;border-radius:50%;filter:blur(70px);opacity:.35;animation:drift 24s ease-in-out infinite alternate}
-.bg i:nth-child(1){width:70vmax;height:70vmax;background:#7e22ce;top:-30vmax;left:-20vmax}
-.bg i:nth-child(2){width:60vmax;height:60vmax;background:#db2777;bottom:-28vmax;right:-18vmax;animation-delay:-8s}
-@keyframes drift{to{transform:translate3d(10vmax,8vmax,0) scale(1.15)}}
-header{display:flex;align-items:center;gap:12px;padding:18px 16px;border-bottom:1px solid var(--line)}
-header img{width:42px;height:42px;border-radius:50%;box-shadow:0 0 0 2px rgba(192,132,252,.7),0 0 16px rgba(147,51,234,.6);animation:glow 3s ease-in-out infinite alternate}
-@keyframes glow{to{box-shadow:0 0 0 2px rgba(244,114,182,.9),0 0 26px rgba(147,51,234,.9)}}
-header h1{font-size:18px;font-weight:800;letter-spacing:.3px}
-header small{display:block;color:var(--mut);font-size:11.5px}
-main{max-width:640px;margin:0 auto;padding:18px 16px 60px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:18px;margin-bottom:14px;backdrop-filter:blur(10px)}
-.rv{opacity:0;transform:translate3d(0,16px,0);animation:rise .55s var(--spring) forwards}
-@keyframes rise{to{opacity:1;transform:none}}
-.card h2{font-size:13px;font-weight:800;letter-spacing:.8px;text-transform:uppercase;color:var(--p);margin-bottom:10px}
-.kv{display:flex;justify-content:space-between;font-size:13.5px;padding:6px 0;border-top:1px solid rgba(255,255,255,.06)}
-.kv:first-child{border-top:0}
+html,body{background:var(--bg);color:#fff;overflow-x:hidden}
+body{font:15px/1.6 system-ui,-apple-system,sans-serif;min-height:100vh;padding-bottom:40px}
+
+/* ==== BACKGROUND: infinite falling particles ==== */
+#stars{position:fixed;inset:0;z-index:0;pointer-events:none}
+.bg-glow{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
+.bg-glow i{position:absolute;border-radius:50%;filter:blur(80px);opacity:.45}
+.bg-glow i:nth-child(1){width:70vmax;height:70vmax;background:#7e22ce;top:-35vmax;left:-25vmax}
+.bg-glow i:nth-child(2){width:60vmax;height:60vmax;background:#db2777;bottom:-30vmax;right:-20vmax}
+
+/* ==== HEADER ==== */
+header{
+  position:relative;z-index:2;
+  display:flex;align-items:center;gap:14px;
+  padding:18px 16px;
+  border-bottom:1px solid var(--line);
+  background:rgba(6,3,13,.55);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+}
+.logo{width:56px;height:56px;flex:none;filter:drop-shadow(0 0 14px rgba(147,51,234,.6))}
+.logo-core{transform-origin:32px 32px;animation:logoPulse 2.6s ease-in-out infinite}
+@keyframes logoPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.16);opacity:.82}}
+.logo-spin{transform-origin:32px 32px;animation:logoSpin 3.4s linear infinite}
+@keyframes logoSpin{to{transform:rotate(360deg)}}
+.logo-xm path{stroke-dasharray:60;stroke-dashoffset:60;animation:drawXm .8s var(--smooth) .2s forwards}
+@keyframes drawXm{to{stroke-dashoffset:0}}
+header h1{font-size:17px;font-weight:900;letter-spacing:.4px;line-height:1.2}
+header small{display:block;color:var(--mut);font-size:11px;margin-top:2px}
+
+/* ==== MAIN ==== */
+main{position:relative;z-index:2;max-width:620px;margin:0 auto;padding:18px 16px 60px}
+.card{
+  background:var(--card);border:1px solid var(--line);
+  border-radius:20px;padding:16px 18px;margin-bottom:14px;
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  opacity:0;transform:translateY(20px);
+  animation:cardIn .55s var(--spring) forwards;
+  animation-delay:calc(var(--i,0) * 70ms + 100ms);
+}
+@keyframes cardIn{to{opacity:1;transform:none}}
+.card h2{
+  font-size:12px;font-weight:800;letter-spacing:.9px;text-transform:uppercase;
+  color:var(--p);margin-bottom:12px;
+  display:flex;justify-content:space-between;align-items:center;gap:8px;
+}
+
+.kv{display:flex;justify-content:space-between;font-size:13.5px;padding:7px 0;
+  border-top:1px solid rgba(255,255,255,.06)}
+.kv:first-child{border-top:0;padding-top:0}
 .kv span:first-child{color:var(--mut)}
-.familybig{font-size:30px;font-weight:900;background:linear-gradient(90deg,#fff,#e9d5ff);-webkit-background-clip:text;background-clip:text;color:transparent;margin:4px 0}
-.pulse{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:700;color:var(--ok)}
-.pulse i{width:8px;height:8px;border-radius:50%;background:var(--ok);animation:pulse 1.6s infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.6)}100%{box-shadow:0 0 0 9px rgba(16,185,129,0)}}
-.skel{height:70px;border-radius:14px;background:rgba(255,255,255,.05);position:relative;overflow:hidden;margin-top:10px}
-.skel::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.08),transparent);transform:translateX(-100%);animation:shim 1.2s ease-in-out infinite}
+.kv span:last-child{font-weight:600}
+
+.familybig{
+  font-size:32px;font-weight:900;line-height:1.1;
+  background:linear-gradient(90deg,#fff,#e9d5ff 60%,#f0abfc);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  margin:2px 0 8px;letter-spacing:-.5px;
+}
+
+.skel{height:64px;border-radius:14px;background:rgba(255,255,255,.05);
+  position:relative;overflow:hidden;margin-top:10px}
+.skel::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.08),transparent);
+  transform:translateX(-100%);animation:shim 1.2s ease-in-out infinite}
 @keyframes shim{to{transform:translateX(100%)}}
-.groupname{font-size:13px;font-weight:800;margin:14px 0 8px;color:#fff;display:flex;align-items:center;gap:6px}
-.empty{color:var(--mut);font-size:13px;padding:8px 0}
-.item{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:13px;margin-top:4px;transition:border-color .25s;opacity:0;transform:translateY(10px);animation:rise .5s var(--spring) forwards}
-.item.sel{border-color:var(--p);box-shadow:0 0 0 1px var(--p) inset}
-.irow{display:flex;justify-content:space-between;align-items:center;gap:10px}
-.iname{font-weight:700;font-size:14px;word-break:break-all}
-.ihash{font:11px monospace;color:var(--mut);margin-top:6px;word-break:break-all}
-.badge{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:800;padding:3px 8px;border-radius:99px;margin-top:8px}
-.badge.ok{background:rgba(16,185,129,.15);color:#34d399}
-.badge.warn{background:rgba(245,158,11,.15);color:#fbbf24}
-button{font:700 13px system-ui,sans-serif;border:0;border-radius:10px;padding:9px 14px;color:#fff;background:var(--g);cursor:pointer;transition:transform .2s;flex:none}
-button:active{transform:scale(.95)}
-button.ghost{background:rgba(147,51,234,.16);color:var(--p)}
-button:disabled{opacity:.55;cursor:wait}
-.ibtn{font:700 11.5px system-ui,sans-serif;border:0;border-radius:9px;padding:8px 11px;color:#fff;background:var(--g);cursor:pointer;flex:none}
-.ibtn.ghost{background:rgba(147,51,234,.16);color:var(--p)}
-.ibtn:active{transform:scale(.95)}
-.ibtn:disabled{opacity:.55;cursor:wait}
-.ibrow{display:flex;gap:6px;flex:none}
-.purpose{font-size:12px;color:var(--mut);margin-top:8px;line-height:1.5}
-.logline{display:flex;gap:8px;font-size:12.5px;color:#d4d4d8;padding:4px 0;opacity:0;animation:rise .4s var(--spring) forwards}
-.logline .t{color:var(--mut);flex:none;font:11px monospace}
-.selbox{display:flex;justify-content:space-between;align-items:center;gap:10px}
-.notice{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);color:#fde68a;font-size:12.5px;border-radius:14px;padding:12px 14px;margin-top:10px}
-.danger{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.4);color:#fecaca;font-size:12.5px;border-radius:14px;padding:12px 14px;margin-top:10px}
-.terminal{background:#0a0612;border:1px solid var(--line);border-radius:12px;padding:12px;font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d4d4d8;white-space:pre-wrap;word-break:break-all;max-height:340px;overflow:auto;min-height:80px}
-.terminal .ok{color:#34d399}
-.terminal .err{color:#f87171}
-.terminal .cmd{color:#c084fc}
-.terminal .mut{color:#a79bbd}
-@media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important}}
+
+/* ==== DRIVERS ==== */
+.group-label{
+  font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase;
+  color:var(--mut);margin:14px 0 6px;padding-left:2px;
+}
+.group-label:first-child{margin-top:0}
+.empty{color:var(--mut);font-size:13px;padding:10px 0}
+
+.driver-item{
+  display:flex;justify-content:space-between;align-items:center;gap:12px;
+  padding:14px;background:rgba(255,255,255,.03);
+  border:1px solid rgba(255,255,255,.08);border-radius:14px;
+  margin-top:6px;
+  opacity:0;transform:translateY(10px);
+  animation:slideUp .5s var(--spring) forwards;
+  animation-delay:calc(var(--d,0) * 60ms + 260ms);
+}
+@keyframes slideUp{to{opacity:1;transform:none}}
+.driver-item.sel{border-color:var(--p);box-shadow:0 0 0 1px var(--p) inset}
+.driver-item.sel .driver-name{color:var(--p)}
+.driver-text{min-width:0;flex:1}
+.driver-name{font-weight:700;font-size:14px;word-break:break-all;transition:color .25s}
+
+/* ==== BUTTONS with bounce ==== */
+button{
+  font:700 13px system-ui,sans-serif;border:0;color:#fff;
+  cursor:pointer;flex:none;letter-spacing:.2px;
+  transition:transform .32s var(--spring),background .2s,opacity .2s;
+}
+button:active:not(:disabled){transform:scale(.92);transition-duration:.08s}
+button:disabled{opacity:.5;cursor:wait}
+
+.load-btn{
+  background:var(--g);padding:10px 16px;border-radius:11px;
+  box-shadow:0 4px 14px rgba(147,51,234,.35);
+  white-space:nowrap;
+}
+.load-btn:active:not(:disabled){transform:scale(.92) translateY(1px)}
+
+.mini-btn{
+  background:rgba(147,51,234,.16);color:var(--p);
+  padding:5px 10px;border-radius:8px;font-size:11px;font-weight:800;
+}
+
+/* ==== OUTPUT RESULT ==== */
+#output{min-height:70px;display:flex;flex-direction:column;justify-content:center}
+.output-empty{color:var(--mut);font-size:13px;text-align:center;padding:14px 0}
+
+.result{display:flex;align-items:center;gap:14px;padding:6px 0;
+  opacity:0;animation:fadeIn .35s var(--smooth) forwards}
+@keyframes fadeIn{to{opacity:1}}
+.result-icon{width:52px;height:52px;flex:none}
+.result-icon svg{width:100%;height:100%;overflow:visible}
+.result-text{min-width:0;flex:1}
+.result-title{font-size:17px;font-weight:900;letter-spacing:.3px;line-height:1.2}
+.result.success .result-title{color:#34d399}
+.result.fail .result-title{color:#f87171}
+.result-reason{
+  font-size:13px;color:#fecaca;margin-top:6px;line-height:1.5;
+  background:rgba(239,68,68,.1);border-left:3px solid var(--bad);
+  padding:8px 10px;border-radius:6px;
+}
+.result-sub{font-size:11.5px;color:var(--mut);margin-top:5px;font-family:ui-monospace,monospace;
+  word-break:break-all}
+
+.draw-circle{stroke-dasharray:63;stroke-dashoffset:63;
+  animation:draw .55s var(--smooth) forwards}
+.draw-check,.draw-x{stroke-dasharray:22;stroke-dashoffset:22;
+  animation:draw .45s var(--smooth) .35s forwards}
+@keyframes draw{to{stroke-dashoffset:0}}
+
+/* ==== MODULES ==== */
+.modrow{display:flex;justify-content:space-between;align-items:center;gap:10px;
+  padding:9px 0;border-top:1px solid rgba(255,255,255,.06);font-size:12.5px}
+.modrow:first-child{border-top:0}
+.modname{font-family:ui-monospace,monospace;font-weight:700;color:#fff;
+  word-break:break-all}
+.modmeta{color:var(--mut);font-size:10.5px;margin-top:2px}
+.modref0{color:#34d399;font-weight:800}
+.modrefn{color:#fbbf24;font-weight:800}
+.unload-btn{background:rgba(239,68,68,.16);color:#fca5a5;
+  padding:7px 12px;border-radius:9px;font-size:11.5px;font-weight:800}
+.unload-btn:active:not(:disabled){transform:scale(.92)}
+
+/* ==== MODAL ==== */
+.modal-bg{
+  position:fixed;inset:0;z-index:1000;padding:24px;
+  display:flex;align-items:center;justify-content:center;
+  background:rgba(6,3,13,.8);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  opacity:0;pointer-events:none;transition:opacity .28s ease;
+}
+.modal-bg.show{opacity:1;pointer-events:auto}
+.modal{
+  background:linear-gradient(155deg,#1c1030,#0f0420);
+  border:1px solid rgba(147,51,234,.35);
+  border-radius:22px;padding:28px 24px 22px;
+  max-width:340px;width:100%;text-align:center;
+  transform:scale(.82) translateY(24px);
+  transition:transform .42s var(--spring);
+  box-shadow:0 28px 70px rgba(0,0,0,.7),
+             0 0 0 1px rgba(255,255,255,.04) inset;
+}
+.modal-bg.show .modal{transform:scale(1) translateY(0)}
+.modal-icon{width:52px;height:52px;margin:0 auto 14px;
+  filter:drop-shadow(0 0 12px rgba(245,158,11,.5));
+  animation:iconPulse 2s ease-in-out infinite}
+@keyframes iconPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}
+.modal-title{font-size:17px;font-weight:900;letter-spacing:.3px;margin-bottom:8px}
+.modal-msg{font-size:13.5px;color:#d4d4d8;line-height:1.55;margin-bottom:20px}
+.modal-actions{display:flex;gap:10px}
+.modal-actions button{
+  flex:1;padding:12px 16px;border-radius:13px;font-size:13.5px;
+  transition:transform .3s var(--spring),background .2s;
+}
+.btn-cancel{background:rgba(255,255,255,.07);color:#fff}
+.btn-cancel:active{transform:scale(.93);transition-duration:.08s}
+.btn-confirm{background:var(--g);color:#fff;
+  box-shadow:0 6px 20px rgba(147,51,234,.4)}
+.btn-confirm:active{transform:scale(.93) translateY(1px);transition-duration:.08s}
+
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:.01ms!important;transition-duration:.01ms!important}
+}
 </style>
 </head>
 <body>
-<div class="bg"><i></i><i></i></div>
+
+<canvas id="stars"></canvas>
+<div class="bg-glow"><i></i><i></i></div>
+
 <header>
-  <img src="/assets/logo.png" alt="XM">
-  <div><h1>XM DRIVER LOADER</h1><small>Kernel-matched driver runner &middot; root via su</small></div>
+  <svg class="logo" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#c084fc"/>
+        <stop offset="50%" stop-color="#9333ea"/>
+        <stop offset="100%" stop-color="#f472b6"/>
+      </linearGradient>
+      <radialGradient id="core">
+        <stop offset="0%" stop-color="#c084fc" stop-opacity="0.45"/>
+        <stop offset="100%" stop-color="#9333ea" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <circle cx="32" cy="32" r="26" fill="url(#core)" class="logo-core"/>
+    <circle cx="32" cy="32" r="28" fill="none" stroke="url(#lg)" stroke-width="2"
+            stroke-dasharray="40 136" stroke-linecap="round" class="logo-spin"/>
+    <circle cx="32" cy="32" r="22" fill="none" stroke="url(#lg)" stroke-width="0.8" opacity="0.35"/>
+    <g class="logo-xm">
+      <path d="M18 24 L26 40 M26 24 L18 40" fill="none" stroke="url(#lg)"
+            stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M28 40 L28 24 L34 32 L40 24 L40 40" fill="none" stroke="url(#lg)"
+            stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </svg>
+  <div>
+    <h1>XM DRIVER LOADER</h1>
+    <small>Kernel-matched &middot; root via su</small>
+  </div>
 </header>
+
 <main>
-  <div class="card rv" style="animation-delay:.05s">
-    <h2>Device Information</h2>
+  <div class="card" style="--i:0">
+    <h2>Device</h2>
     <div id="deviceInfo"><div class="skel"></div></div>
   </div>
 
-  <div class="card rv" style="animation-delay:.12s">
-    <h2>Kernel Family</h2>
+  <div class="card" style="--i:1">
+    <h2>Kernel</h2>
     <div class="familybig" id="familyBig">Detecting&hellip;</div>
-    <div class="kv"><span>Reported kernel</span><span id="kernelFull">&ndash;</span></div>
+    <div class="kv"><span>Reported</span><span id="kernelFull">&ndash;</span></div>
   </div>
 
-  <div class="card rv" style="animation-delay:.2s">
-    <h2>Compatible Driver Files</h2>
-    <div id="driverGroups"><div class="skel"></div><div class="skel"></div></div>
+  <div class="card" style="--i:2">
+    <h2>Drivers</h2>
+    <div id="drivers"><div class="skel"></div></div>
   </div>
 
-  <div class="card rv" style="animation-delay:.28s">
-    <h2>Execution Output</h2>
-    <div id="terminal" class="terminal"><span class="mut">No driver executed yet.</span></div>
+  <div class="card" style="--i:3">
+    <h2>Result</h2>
+    <div id="output"><div class="output-empty">No driver loaded yet.</div></div>
   </div>
 
-  <div class="card rv" style="animation-delay:.36s">
-    <h2>Selected File</h2>
-    <div class="selbox">
-      <span id="selectionText" style="color:var(--mut);font-size:13.5px">No file selected</span>
-      <span class="pulse" id="selPulse" style="display:none"><i></i>Loaded</span>
-    </div>
-    <div class="danger">
-      "Load &amp; Run" copies the driver to <code>/data/local/tmp/</code> and executes it as
-      <strong>root</strong> via <code>su -c</code>. The first run may trigger a Magisk /
-      KernelSU root prompt — approve it for Termux.
-    </div>
-  </div>
-
-  <div class="card rv" style="animation-delay:.44s">
-    <h2>System Log</h2>
-    <div id="log"></div>
+  <div class="card" style="--i:4">
+    <h2>Loaded Modules <button class="mini-btn" id="refreshModules">Refresh</button></h2>
+    <div id="modules"><div class="output-empty">Loading&hellip;</div></div>
   </div>
 </main>
 
+<div class="modal-bg" id="modalBg">
+  <div class="modal">
+    <svg viewBox="0 0 24 24" class="modal-icon">
+      <path d="M12 2 L22 20 L2 20 Z" fill="none" stroke="#f59e0b"
+            stroke-width="2" stroke-linejoin="round"/>
+      <path d="M12 9 L12 14" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="12" cy="17" r="1.2" fill="#f59e0b"/>
+    </svg>
+    <h3 class="modal-title">Confirm</h3>
+    <p class="modal-msg"></p>
+    <div class="modal-actions">
+      <button class="btn-cancel">Cancel</button>
+      <button class="btn-confirm">Confirm</button>
+    </div>
+  </div>
+</div>
+
 <script>
-let selected = null;
+/* ===== Background: infinite falling particles ===== */
+(function(){
+  const canvas = document.getElementById('stars');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  let W = 0, H = 0;
+  const particles = [];
+  const COUNT = 70;
 
-function log(msg){
-  const el=document.getElementById('log');
-  const row=document.createElement('div'); row.className='logline';
-  row.innerHTML='<span class="t">'+new Date().toLocaleTimeString()+'</span><span>'+msg+'</span>';
-  el.appendChild(row);
-  el.scrollTop = el.scrollHeight;
-}
-
-function badge(file){
-  const b=document.createElement('span');
-  b.className='badge '+(file.hash_matches_manifest?'ok':'warn');
-  b.textContent=file.hash_matches_manifest?'Matches manifest hash':'No manifest hash on file - verify manually';
-  return b.outerHTML;
-}
-
-function setTerminal(parts){
-  const term = document.getElementById('terminal');
-  term.textContent = '';
-  for (const p of parts) {
-    const span = document.createElement('span');
-    if (p.cls) span.className = p.cls;
-    span.textContent = p.text;
-    term.appendChild(span);
+  function resize(){
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
   }
-  term.scrollTop = term.scrollHeight;
+
+  function seed(){
+    particles.length = 0;
+    for (let i = 0; i < COUNT; i++){
+      particles.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: Math.random() * 1.6 + 0.4,
+        vy: Math.random() * 0.9 + 0.35,
+        vx: (Math.random() - 0.5) * 0.18,
+        op: Math.random() * 0.5 + 0.25,
+        col: Math.random() > 0.55 ? '200,130,250' : '244,114,182'
+      });
+    }
+  }
+
+  function tick(){
+    ctx.clearRect(0, 0, W, H);
+    for (let i = 0; i < particles.length; i++){
+      const p = particles[i];
+      p.y += p.vy;
+      p.x += p.vx;
+      if (p.y > H + 6) { p.y = -6; p.x = Math.random() * W; }
+      if (p.x > W + 6) p.x = -6;
+      if (p.x < -6) p.x = W + 6;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(' + p.col + ',' + p.op + ')';
+      ctx.fill();
+    }
+    requestAnimationFrame(tick);
+  }
+
+  resize();
+  seed();
+  tick();
+
+  let t;
+  window.addEventListener('resize', () => {
+    clearTimeout(t);
+    t = setTimeout(() => { resize(); seed(); }, 200);
+  });
+})();
+
+/* ===== Utilities ===== */
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
 }
 
-async function selectDriver(group, file, card){
-  document.querySelectorAll('.item').forEach(x => x.classList.remove('sel'));
-  card.classList.add('sel');
-  selected = group + '/' + file.name;
-  document.getElementById('selectionText').textContent = selected;
-  document.getElementById('selPulse').style.display = 'none';
-  log('File selected: ' + selected);
+/* ===== Custom animated confirm modal ===== */
+function confirmDialog(title, msg, confirmText){
+  return new Promise(resolve => {
+    const bg = document.getElementById('modalBg');
+    bg.querySelector('.modal-title').textContent = title;
+    bg.querySelector('.modal-msg').textContent = msg;
+    bg.querySelector('.btn-confirm').textContent = confirmText || 'Confirm';
+
+    bg.classList.add('show');
+
+    const done = (val) => {
+      bg.classList.remove('show');
+      setTimeout(() => {
+        bg.querySelector('.btn-confirm').onclick = null;
+        bg.querySelector('.btn-cancel').onclick = null;
+        bg.onclick = null;
+      }, 420);
+      resolve(val);
+    };
+    bg.querySelector('.btn-confirm').onclick = () => done(true);
+    bg.querySelector('.btn-cancel').onclick  = () => done(false);
+    bg.onclick = (e) => { if (e.target === bg) done(false); };
+  });
+}
+
+/* ===== Render result ===== */
+function renderResult(r){
+  const out = document.getElementById('output');
+
+  if (r.success){
+    out.innerHTML =
+      '<div class="result success">' +
+        '<div class="result-icon">' +
+          '<svg viewBox="0 0 24 24">' +
+            '<circle cx="12" cy="12" r="10" fill="none" stroke="#10b981" ' +
+              'stroke-width="2.2" class="draw-circle"/>' +
+            '<path d="M7 12.5 L10.5 16 L17 9" fill="none" stroke="#10b981" ' +
+              'stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" ' +
+              'class="draw-check"/>' +
+          '</svg>' +
+        '</div>' +
+        '<div class="result-text">' +
+          '<div class="result-title">Loaded successfully</div>' +
+          (r.staged_path ? '<div class="result-sub">' + esc(r.staged_path) + '</div>' : '') +
+        '</div>' +
+      '</div>';
+    return;
+  }
+
+  const reason = r.hint || r.message || 'Unknown error';
+  out.innerHTML =
+    '<div class="result fail">' +
+      '<div class="result-icon">' +
+        '<svg viewBox="0 0 24 24">' +
+          '<circle cx="12" cy="12" r="10" fill="none" stroke="#ef4444" ' +
+            'stroke-width="2.2" class="draw-circle"/>' +
+          '<path d="M9 9 L15 15 M15 9 L9 15" fill="none" stroke="#ef4444" ' +
+            'stroke-width="2.8" stroke-linecap="round" class="draw-x"/>' +
+        '</svg>' +
+      '</div>' +
+      '<div class="result-text">' +
+        '<div class="result-title">Failed</div>' +
+        '<div class="result-reason">' + esc(reason) + '</div>' +
+      '</div>' +
+    '</div>';
+}
+
+/* ===== Modules ===== */
+async function refreshModules(){
+  const el = document.getElementById('modules');
   try {
-    const r = await (await fetch('/api/stage', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({path: file.path, sha256: file.sha256})
-    })).json();
-    if (r.success) log('Selection recorded (id ' + r.record.id + ').');
-  } catch(e) { log('Stage record failed: ' + e); }
+    const r = await (await fetch('/api/modules')).json();
+    if (!r.modules.length){
+      el.innerHTML = '<div class="output-empty">No loadable modules reported.</div>';
+      return;
+    }
+    el.innerHTML = '';
+    for (const m of r.modules){
+      const row = document.createElement('div');
+      row.className = 'modrow';
+      const refCls = m.refcount === 0 ? 'modref0' : 'modrefn';
+      row.innerHTML =
+        '<div>' +
+          '<div class="modname">' + esc(m.name) + '</div>' +
+          '<div class="modmeta">' + esc(m.size) + ' B &middot; refs: ' +
+            '<span class="' + refCls + '">' + m.refcount + '</span></div>' +
+        '</div>';
+      const btn = document.createElement('button');
+      btn.className = 'unload-btn';
+      btn.textContent = 'Unload';
+      if (m.refcount > 0){
+        btn.disabled = true;
+        btn.title = 'Module in use — cannot unload while refcount > 0';
+      }
+      btn.onclick = async () => {
+        const ok = await confirmDialog(
+          'Unload module?',
+          'rmmod "' + m.name + '"\n\nOnly continue if you know this module is safe to remove.',
+          'Unload'
+        );
+        if (!ok) return;
+        btn.disabled = true; btn.textContent = '...';
+        try {
+          const u = await (await fetch('/api/unload', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({name: m.name})
+          })).json();
+          if (!u.success) {
+            await confirmDialog('Unload failed', u.message || 'rmmod failed', 'OK');
+          }
+        } catch(e){}
+        await refreshModules();
+      };
+      row.appendChild(btn);
+      el.appendChild(row);
+    }
+  } catch(e){
+    el.innerHTML = '<div class="output-empty">Could not load modules.</div>';
+  }
 }
 
-async function loadDriver(group, file, card, btn){
-  if (!confirm('Execute "' + file.name + '" as ROOT?\n\n' +
-               'It will be copied to /data/local/tmp/ and run with su.\n' +
-               'Only continue if you trust this script.')) return;
+/* ===== Load driver ===== */
+async function loadDriver(file, card, btn){
+  const ok = await confirmDialog(
+    'Run as root?',
+    'Execute "' + file.name + '" as root?\n\n' +
+    'Copied to /data/local/tmp/ and run with su.\n' +
+    'Only continue if you trust this script.',
+    'Load & Run'
+  );
+  if (!ok) return;
 
-  document.querySelectorAll('.item').forEach(x => x.classList.remove('sel'));
+  document.querySelectorAll('.driver-item').forEach(x => x.classList.remove('sel'));
   card.classList.add('sel');
-  selected = group + '/' + file.name;
-  document.getElementById('selectionText').textContent = selected;
-  document.getElementById('selPulse').style.display = 'none';
 
   const original = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Running...';
-  log('Copying to /data/local/tmp/ and executing with root: ' + selected);
-  setTerminal([
-    {text:'$ su -c "cp ... /data/local/tmp/ && chmod 700 ... && sh ..."\n\n', cls:'cmd'},
-    {text:'Waiting for root prompt (approve in Magisk/KernelSU if shown)...\n', cls:'mut'},
-  ]);
+  btn.disabled = true;
+  btn.textContent = 'Running…';
+
+  document.getElementById('output').innerHTML =
+    '<div class="output-empty">Running&hellip; approve the root prompt if shown.</div>';
 
   try {
     const r = await (await fetch('/api/load', {
@@ -387,30 +736,18 @@ async function loadDriver(group, file, card, btn){
       body: JSON.stringify({path: file.path, sha256: file.sha256})
     })).json();
 
-    const out = [];
-    out.push({text:'$ su -c "sh ' + (r.staged_path || '/data/local/tmp/xm_driver_*.sh') + '"\n\n', cls:'cmd'});
-    if (r.stdout) out.push({text:r.stdout + (r.stdout.endsWith('\n')?'':'\n')});
-    if (r.stderr) out.push({text:r.stderr + (r.stderr.endsWith('\n')?'':'\n'), cls:'err'});
-    out.push({text:'\n' + (r.message || ''), cls: r.success ? 'ok' : 'err'});
-    if (r.record && r.record.id) out.push({text:'\nAudit record: ' + r.record.id, cls:'mut'});
-    setTerminal(out);
-
-    if (r.success) {
-      document.getElementById('selPulse').style.display = 'inline-flex';
-      log('Driver executed successfully: ' + selected);
-    } else {
-      log('Driver failed: ' + (r.message || 'unknown error'));
-    }
-  } catch(e) {
-    setTerminal([{text:'Network error: ' + e, cls:'err'}]);
-    log('Network error during load: ' + e);
+    renderResult(r);
+    await refreshModules();
+  } catch(e){
+    renderResult({success: false, message: 'Network error: ' + e});
   } finally {
-    btn.disabled = false; btn.textContent = original;
+    btn.disabled = false;
+    btn.textContent = original;
   }
 }
 
+/* ===== Init ===== */
 async function init(){
-  log('Starting device scan...');
   const d = await (await fetch('/api/scan')).json();
 
   document.getElementById('deviceInfo').innerHTML = [
@@ -418,56 +755,55 @@ async function init(){
     ['Manufacturer', d.device.manufacturer],
     ['Android', d.device.android + ' (SDK ' + d.device.sdk + ')'],
     ['Architecture', d.device.architecture],
-    ['Root binary present', d.device.root_binary_present ? 'Yes' : 'No'],
-  ].map(x => '<div class="kv"><span>'+x[0]+'</span><span>'+x[1]+'</span></div>').join('');
+    ['Root present', d.device.root_binary_present ? 'Yes' : 'No'],
+  ].map(x => '<div class="kv"><span>'+esc(x[0])+'</span><span>'+esc(x[1])+'</span></div>').join('');
 
   document.getElementById('familyBig').textContent = d.family || 'Unrecognized';
   document.getElementById('kernelFull').textContent = d.kernel || 'Unknown';
-  log('Kernel family resolved: ' + (d.family || 'unrecognized'));
 
-  if (!d.device.root_binary_present) {
-    log('WARNING: no su binary detected — Load & Run will fail.');
-  }
-
-  const box = document.getElementById('driverGroups');
+  const box = document.getElementById('drivers');
   box.innerHTML = '';
-  let delay = 0;
-  for (const group of d.groups) {
-    const h = document.createElement('div'); h.className = 'groupname'; h.textContent = group.name;
+
+  let counter = 0;
+  for (const group of d.groups){
+    if (!group.matches.length) continue;
+
+    const h = document.createElement('div');
+    h.className = 'group-label';
+    h.textContent = group.name;
     box.appendChild(h);
-    if (!group.matches.length) {
-      const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'No matching files found for this kernel family.';
-      box.appendChild(e);
-      continue;
-    }
-    for (const file of group.matches) {
-      const card = document.createElement('div');
-      card.className = 'item';
-      card.style.animationDelay = (delay += 60) + 'ms';
-      card.innerHTML =
-        '<div class="irow">' +
-          '<span class="iname">' + file.name + '</span>' +
-          '<div class="ibrow">' +
-            '<button class="ibtn ghost" data-act="sel">Select</button>' +
-            '<button class="ibtn" data-act="load">Load &amp; Run</button>' +
-          '</div>' +
+
+    for (const file of group.matches){
+      const item = document.createElement('div');
+      item.className = 'driver-item';
+      item.style.setProperty('--d', counter++);
+
+      item.innerHTML =
+        '<div class="driver-text">' +
+          '<div class="driver-name">' + esc(file.name) + '</div>' +
         '</div>' +
-        '<div class="ihash">SHA-256: ' + file.sha256 + '</div>' +
-        badge(file) +
-        '<div class="purpose">' + file.documented_purpose +
-          ' &middot; documented kernel: ' + file.documented_kernel + '</div>';
+        '<button class="load-btn">Load &amp; Run</button>';
 
-      const selBtn  = card.querySelector('[data-act="sel"]');
-      const loadBtn = card.querySelector('[data-act="load"]');
-      selBtn.onclick  = () => selectDriver(group.name, file, card);
-      loadBtn.onclick = () => loadDriver(group.name, file, card, loadBtn);
+      const btn = item.querySelector('.load-btn');
+      btn.onclick = () => loadDriver(file, item, btn);
 
-      box.appendChild(card);
+      box.appendChild(item);
     }
   }
-  log('Catalogue scan complete.');
+
+  if (!box.children.length){
+    box.innerHTML = '<div class="empty">No matching drivers found for this kernel.</div>';
+  }
+
+  await refreshModules();
 }
-init().catch(() => log('Backend connection error.'));
+
+document.getElementById('refreshModules').onclick = refreshModules;
+
+init().catch(() =>
+  document.getElementById('drivers').innerHTML =
+    '<div class="empty">Backend connection error.</div>'
+);
 </script>
 </body>
 </html>
