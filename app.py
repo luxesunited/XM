@@ -1,23 +1,27 @@
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import time
 import uuid
 
 from flask import Flask, jsonify, request, send_from_directory, render_template_string
 
-from device import get_device, kernel_family, scan_catalog
+from device import get_device, kernel_family, scan_catalog, sha256_of
 
 app = Flask(__name__)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DRIVER_DIR = os.path.join(ROOT, "drivers")
 MANIFEST_PATH = os.path.join(ROOT, "drivers.json")
-STAGE_DIR = os.path.join(ROOT, ".stage")  # audit-only staging records, never executed from here
+STAGE_DIR = os.path.join(ROOT, ".stage")
 os.makedirs(STAGE_DIR, exist_ok=True)
+
+TMP_DIR = "/data/local/tmp"
 
 
 def load_manifest():
-    """Keys the manifest by relative path (e.g. 'RT/driver.sh') so device.scan_catalog can look items up."""
     try:
         with open(MANIFEST_PATH, "r") as f:
             raw = json.load(f).get("drivers", [])
@@ -34,6 +38,24 @@ def load_manifest():
                 "version": d.get("version", ""),
             }
     return out
+
+
+def find_su():
+    for candidate in ("su", "/system/xbin/su", "/system/bin/su",
+                      "/sbin/su", "/su/bin/su", "/debug_ramdisk/su"):
+        if "/" in candidate:
+            if os.path.exists(candidate):
+                return candidate
+        else:
+            p = shutil.which(candidate)
+            if p:
+                return p
+    return None
+
+
+def save_audit(record):
+    with open(os.path.join(STAGE_DIR, record["id"] + ".json"), "w") as f:
+        json.dump(record, f, indent=2)
 
 
 @app.route("/")
@@ -63,11 +85,7 @@ def api_scan():
 
 @app.route("/api/stage", methods=["POST"])
 def api_stage():
-    """
-    Records that the user reviewed and selected a file. This is bookkeeping only:
-    it copies nothing, runs nothing, and grants no permissions. It exists so a
-    person auditing this device later can see exactly what was selected and when.
-    """
+    """Audit-only record: highlights a selection. Does not execute anything."""
     data = request.get_json(silent=True) or {}
     path = str(data.get("path", ""))
     sha256 = str(data.get("sha256", ""))
@@ -84,13 +102,102 @@ def api_stage():
         "path": path,
         "claimed_sha256": sha256,
         "staged_at": time.time(),
-        "status": "staged_for_review",
-        "note": "No privileged operation was performed. Root authorization and execution are not implemented in this build.",
+        "status": "selected_for_review",
+        "note": "Selection recorded. No copy or execution performed by this endpoint.",
     }
-    with open(os.path.join(STAGE_DIR, record_id + ".json"), "w") as f:
-        json.dump(record, f, indent=2)
-
+    save_audit(record)
     return jsonify({"success": True, "record": record})
+
+
+@app.route("/api/load", methods=["POST"])
+def api_load():
+    """
+    Copy the selected driver to /data/local/tmp/ and execute it as root.
+    Returns stdout/stderr and an audit record.
+    """
+    data = request.get_json(silent=True) or {}
+    path = str(data.get("path", ""))
+    claimed_sha = str(data.get("sha256", ""))
+
+    if not path or ".." in path or path.startswith("/"):
+        return jsonify({"success": False, "message": "Invalid path."}), 400
+
+    full = os.path.realpath(os.path.join(DRIVER_DIR, path))
+    if not full.startswith(os.path.realpath(DRIVER_DIR) + os.sep):
+        return jsonify({"success": False, "message": "Path escapes driver directory."}), 400
+    if not os.path.isfile(full):
+        return jsonify({"success": False, "message": "File not found."}), 404
+
+    actual_sha = sha256_of(full)
+    if claimed_sha and actual_sha != claimed_sha:
+        return jsonify({
+            "success": False,
+            "message": "Integrity check failed: file changed since scan. Re-scan first.",
+        }), 409
+
+    su = find_su()
+    if not su:
+        return jsonify({
+            "success": False,
+            "message": "su binary not found. Root access is required (Magisk/KernelSU).",
+        }), 403
+
+    record_id = uuid.uuid4().hex[:12]
+    staged_name = f"xm_driver_{record_id}.sh"
+    staged_path = os.path.join(TMP_DIR, staged_name)
+
+    record = {
+        "id": record_id,
+        "path": path,
+        "sha256": actual_sha,
+        "staged_at": time.time(),
+        "staged_path": staged_path,
+        "status": "executing",
+    }
+    save_audit(record)
+
+    q_src = shlex.quote(full)
+    q_dst = shlex.quote(staged_path)
+    # One su invocation: copy, chmod, run. stdin closed so drivers can't hang on input.
+    command = f"cp {q_src} {q_dst} && chmod 700 {q_dst} && sh {q_dst}"
+
+    try:
+        proc = subprocess.run(
+            [su, "-c", command],
+            capture_output=True, text=True,
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        record["status"] = "timeout"
+        save_audit(record)
+        return jsonify({
+            "success": False,
+            "message": "Driver execution timed out after 180s.",
+            "record": record,
+        }), 504
+    except Exception as e:
+        record["status"] = "error"
+        record["error"] = str(e)
+        save_audit(record)
+        return jsonify({"success": False, "message": str(e), "record": record}), 500
+
+    record["status"] = "completed" if proc.returncode == 0 else "failed"
+    record["returncode"] = proc.returncode
+    record["stdout"] = proc.stdout[-16000:]
+    record["stderr"] = proc.stderr[-16000:]
+    save_audit(record)
+
+    return jsonify({
+        "success": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+        "staged_path": staged_path,
+        "record": record,
+        "message": ("Driver executed successfully." if proc.returncode == 0
+                    else f"Driver exited with code {proc.returncode}."),
+    })
 
 
 HTML = r"""
@@ -131,7 +238,7 @@ main{max-width:640px;margin:0 auto;padding:18px 16px 60px}
 @keyframes shim{to{transform:translateX(100%)}}
 .groupname{font-size:13px;font-weight:800;margin:14px 0 8px;color:#fff;display:flex;align-items:center;gap:6px}
 .empty{color:var(--mut);font-size:13px;padding:8px 0}
-.item{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:13px;margin-top:4px;transition:border-color .25s,transform .25s;opacity:0;transform:translateY(10px);animation:rise .5s var(--spring) forwards}
+.item{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:13px;margin-top:4px;transition:border-color .25s;opacity:0;transform:translateY(10px);animation:rise .5s var(--spring) forwards}
 .item.sel{border-color:var(--p);box-shadow:0 0 0 1px var(--p) inset}
 .irow{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .iname{font-weight:700;font-size:14px;word-break:break-all}
@@ -142,11 +249,23 @@ main{max-width:640px;margin:0 auto;padding:18px 16px 60px}
 button{font:700 13px system-ui,sans-serif;border:0;border-radius:10px;padding:9px 14px;color:#fff;background:var(--g);cursor:pointer;transition:transform .2s;flex:none}
 button:active{transform:scale(.95)}
 button.ghost{background:rgba(147,51,234,.16);color:var(--p)}
+button:disabled{opacity:.55;cursor:wait}
+.ibtn{font:700 11.5px system-ui,sans-serif;border:0;border-radius:9px;padding:8px 11px;color:#fff;background:var(--g);cursor:pointer;flex:none}
+.ibtn.ghost{background:rgba(147,51,234,.16);color:var(--p)}
+.ibtn:active{transform:scale(.95)}
+.ibtn:disabled{opacity:.55;cursor:wait}
+.ibrow{display:flex;gap:6px;flex:none}
 .purpose{font-size:12px;color:var(--mut);margin-top:8px;line-height:1.5}
 .logline{display:flex;gap:8px;font-size:12.5px;color:#d4d4d8;padding:4px 0;opacity:0;animation:rise .4s var(--spring) forwards}
 .logline .t{color:var(--mut);flex:none;font:11px monospace}
 .selbox{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .notice{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);color:#fde68a;font-size:12.5px;border-radius:14px;padding:12px 14px;margin-top:10px}
+.danger{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.4);color:#fecaca;font-size:12.5px;border-radius:14px;padding:12px 14px;margin-top:10px}
+.terminal{background:#0a0612;border:1px solid var(--line);border-radius:12px;padding:12px;font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d4d4d8;white-space:pre-wrap;word-break:break-all;max-height:340px;overflow:auto;min-height:80px}
+.terminal .ok{color:#34d399}
+.terminal .err{color:#f87171}
+.terminal .cmd{color:#c084fc}
+.terminal .mut{color:#a79bbd}
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important}}
 </style>
 </head>
@@ -154,7 +273,7 @@ button.ghost{background:rgba(147,51,234,.16);color:var(--p)}
 <div class="bg"><i></i><i></i></div>
 <header>
   <img src="/assets/logo.png" alt="XM">
-  <div><h1>XM DRIVER LOADER</h1><small>Catalogue &amp; integrity audit - review only</small></div>
+  <div><h1>XM DRIVER LOADER</h1><small>Kernel-matched driver runner &middot; root via su</small></div>
 </header>
 <main>
   <div class="card rv" style="animation-delay:.05s">
@@ -174,15 +293,24 @@ button.ghost{background:rgba(147,51,234,.16);color:var(--p)}
   </div>
 
   <div class="card rv" style="animation-delay:.28s">
-    <h2>Selected File</h2>
-    <div class="selbox">
-      <span id="selectionText" style="color:var(--mut);font-size:13.5px">No file selected</span>
-      <span class="pulse" id="selPulse" style="display:none"><i></i>Staged</span>
-    </div>
-    <div class="notice">This panel only records a review selection. It does not request root, copy files to a staging path, or execute anything. No execution step exists in this build.</div>
+    <h2>Execution Output</h2>
+    <div id="terminal" class="terminal"><span class="mut">No driver executed yet.</span></div>
   </div>
 
   <div class="card rv" style="animation-delay:.36s">
+    <h2>Selected File</h2>
+    <div class="selbox">
+      <span id="selectionText" style="color:var(--mut);font-size:13.5px">No file selected</span>
+      <span class="pulse" id="selPulse" style="display:none"><i></i>Loaded</span>
+    </div>
+    <div class="danger">
+      "Load &amp; Run" copies the driver to <code>/data/local/tmp/</code> and executes it as
+      <strong>root</strong> via <code>su -c</code>. The first run may trigger a Magisk /
+      KernelSU root prompt — approve it for Termux.
+    </div>
+  </div>
+
+  <div class="card rv" style="animation-delay:.44s">
     <h2>System Log</h2>
     <div id="log"></div>
   </div>
@@ -190,18 +318,97 @@ button.ghost{background:rgba(147,51,234,.16);color:var(--p)}
 
 <script>
 let selected = null;
+
 function log(msg){
   const el=document.getElementById('log');
   const row=document.createElement('div'); row.className='logline';
   row.innerHTML='<span class="t">'+new Date().toLocaleTimeString()+'</span><span>'+msg+'</span>';
   el.appendChild(row);
+  el.scrollTop = el.scrollHeight;
 }
-function badge(group,i){
+
+function badge(file){
   const b=document.createElement('span');
-  b.className='badge '+(i.hash_matches_manifest?'ok':'warn');
-  b.textContent=i.hash_matches_manifest?'Matches manifest hash':'No manifest hash on file - verify manually';
+  b.className='badge '+(file.hash_matches_manifest?'ok':'warn');
+  b.textContent=file.hash_matches_manifest?'Matches manifest hash':'No manifest hash on file - verify manually';
   return b.outerHTML;
 }
+
+function setTerminal(parts){
+  const term = document.getElementById('terminal');
+  term.textContent = '';
+  for (const p of parts) {
+    const span = document.createElement('span');
+    if (p.cls) span.className = p.cls;
+    span.textContent = p.text;
+    term.appendChild(span);
+  }
+  term.scrollTop = term.scrollHeight;
+}
+
+async function selectDriver(group, file, card){
+  document.querySelectorAll('.item').forEach(x => x.classList.remove('sel'));
+  card.classList.add('sel');
+  selected = group + '/' + file.name;
+  document.getElementById('selectionText').textContent = selected;
+  document.getElementById('selPulse').style.display = 'none';
+  log('File selected: ' + selected);
+  try {
+    const r = await (await fetch('/api/stage', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path: file.path, sha256: file.sha256})
+    })).json();
+    if (r.success) log('Selection recorded (id ' + r.record.id + ').');
+  } catch(e) { log('Stage record failed: ' + e); }
+}
+
+async function loadDriver(group, file, card, btn){
+  if (!confirm('Execute "' + file.name + '" as ROOT?\n\n' +
+               'It will be copied to /data/local/tmp/ and run with su.\n' +
+               'Only continue if you trust this script.')) return;
+
+  document.querySelectorAll('.item').forEach(x => x.classList.remove('sel'));
+  card.classList.add('sel');
+  selected = group + '/' + file.name;
+  document.getElementById('selectionText').textContent = selected;
+  document.getElementById('selPulse').style.display = 'none';
+
+  const original = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Running...';
+  log('Copying to /data/local/tmp/ and executing with root: ' + selected);
+  setTerminal([
+    {text:'$ su -c "cp ... /data/local/tmp/ && chmod 700 ... && sh ..."\n\n', cls:'cmd'},
+    {text:'Waiting for root prompt (approve in Magisk/KernelSU if shown)...\n', cls:'mut'},
+  ]);
+
+  try {
+    const r = await (await fetch('/api/load', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path: file.path, sha256: file.sha256})
+    })).json();
+
+    const out = [];
+    out.push({text:'$ su -c "sh ' + (r.staged_path || '/data/local/tmp/xm_driver_*.sh') + '"\n\n', cls:'cmd'});
+    if (r.stdout) out.push({text:r.stdout + (r.stdout.endsWith('\n')?'':'\n')});
+    if (r.stderr) out.push({text:r.stderr + (r.stderr.endsWith('\n')?'':'\n'), cls:'err'});
+    out.push({text:'\n' + (r.message || ''), cls: r.success ? 'ok' : 'err'});
+    if (r.record && r.record.id) out.push({text:'\nAudit record: ' + r.record.id, cls:'mut'});
+    setTerminal(out);
+
+    if (r.success) {
+      document.getElementById('selPulse').style.display = 'inline-flex';
+      log('Driver executed successfully: ' + selected);
+    } else {
+      log('Driver failed: ' + (r.message || 'unknown error'));
+    }
+  } catch(e) {
+    setTerminal([{text:'Network error: ' + e, cls:'err'}]);
+    log('Network error during load: ' + e);
+  } finally {
+    btn.disabled = false; btn.textContent = original;
+  }
+}
+
 async function init(){
   log('Starting device scan...');
   const d = await (await fetch('/api/scan')).json();
@@ -217,6 +424,10 @@ async function init(){
   document.getElementById('familyBig').textContent = d.family || 'Unrecognized';
   document.getElementById('kernelFull').textContent = d.kernel || 'Unknown';
   log('Kernel family resolved: ' + (d.family || 'unrecognized'));
+
+  if (!d.device.root_binary_present) {
+    log('WARNING: no su binary detected — Load & Run will fail.');
+  }
 
   const box = document.getElementById('driverGroups');
   box.innerHTML = '';
@@ -234,27 +445,23 @@ async function init(){
       card.className = 'item';
       card.style.animationDelay = (delay += 60) + 'ms';
       card.innerHTML =
-        '<div class="irow"><span class="iname">' + file.name + '</span>' +
-        '<button data-group="'+group.name+'" data-path="'+file.path+'" data-sha="'+file.sha256+'">Select</button></div>' +
+        '<div class="irow">' +
+          '<span class="iname">' + file.name + '</span>' +
+          '<div class="ibrow">' +
+            '<button class="ibtn ghost" data-act="sel">Select</button>' +
+            '<button class="ibtn" data-act="load">Load &amp; Run</button>' +
+          '</div>' +
+        '</div>' +
         '<div class="ihash">SHA-256: ' + file.sha256 + '</div>' +
-        badge(group.name, file) +
-        '<div class="purpose">' + file.documented_purpose + ' &middot; documented kernel: ' + file.documented_kernel + '</div>';
-      card.querySelector('button').onclick = async (e) => {
-        document.querySelectorAll('.item').forEach(x => x.classList.remove('sel'));
-        card.classList.add('sel');
-        const path = e.target.dataset.path, sha = e.target.dataset.sha;
-        selected = group.name + '/' + file.name;
-        document.getElementById('selectionText').textContent = selected;
-        document.getElementById('selPulse').style.display = 'none';
-        log('File selected for review: ' + selected);
-        const r = await (await fetch('/api/stage', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({path, sha256: sha})})).json();
-        if (r.success) {
-          document.getElementById('selPulse').style.display = 'inline-flex';
-          log('Review record saved (id ' + r.record.id + '). ' + r.record.note);
-        } else {
-          log('Could not save review record: ' + r.message);
-        }
-      };
+        badge(file) +
+        '<div class="purpose">' + file.documented_purpose +
+          ' &middot; documented kernel: ' + file.documented_kernel + '</div>';
+
+      const selBtn  = card.querySelector('[data-act="sel"]');
+      const loadBtn = card.querySelector('[data-act="load"]');
+      selBtn.onclick  = () => selectDriver(group.name, file, card);
+      loadBtn.onclick = () => loadDriver(group.name, file, card, loadBtn);
+
       box.appendChild(card);
     }
   }
